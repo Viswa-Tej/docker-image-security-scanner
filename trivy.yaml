@@ -1,0 +1,16 @@
+# Local Trivy config — used when running trivy manually
+severity:
+  - UNKNOWN
+  - LOW
+  - MEDIUM
+  - HIGH
+  - CRITICAL
+exit-code: 0
+format: table
+vuln-type:
+  - os
+  - library
+scanners:
+  - vuln
+  - secret
+  - misconfig

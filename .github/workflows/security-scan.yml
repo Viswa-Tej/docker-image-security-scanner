@@ -1,0 +1,196 @@
+name: Docker Image Security Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 8 * * 1'   # every Monday 8am — weekly rescan
+
+jobs:
+
+  # ── Job 1: Build the Docker image ─────────────────────────────────────────
+  build:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    outputs:
+      image_name: ${{ steps.set.outputs.image_name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        id: set
+        run: echo "image_name=user-api:${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Build Docker image
+        run: docker build -t user-api:${{ github.sha }} .
+
+      - name: Save image as tar
+        run: docker save user-api:${{ github.sha }} -o image.tar
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+
+  # ── Job 2: Trivy scan — full vulnerability report ─────────────────────────
+  trivy-scan:
+    name: Trivy Vulnerability Scan
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Load Docker image
+        run: docker load -i image.tar
+
+      - name: Run Trivy — full vulnerability report (informational)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: user-api:${{ github.sha }}
+          format: table
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '0'        # never fail — just report everything
+
+      - name: Run Trivy — CRITICAL only (pipeline gate)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: user-api:${{ github.sha }}
+          format: table
+          severity: CRITICAL
+          exit-code: '1'        # FAIL pipeline if ANY critical CVE found
+        continue-on-error: true
+        id: critical-scan
+
+      - name: Run Trivy — JSON report for summary
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: user-api:${{ github.sha }}
+          format: json
+          output: trivy-results.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: '0'
+
+      - name: Upload Trivy JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-results.json
+          retention-days: 30
+
+      - name: Generate scan summary
+        if: always()
+        run: |
+          echo "## Trivy Security Scan Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Severity | Count |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          if [ -f trivy-results.json ]; then
+            CRITICAL=$(cat trivy-results.json | python3 -c "
+import json,sys
+data=json.load(sys.stdin)
+results=data.get('Results',[])
+counts={'CRITICAL':0,'HIGH':0,'MEDIUM':0,'LOW':0,'UNKNOWN':0}
+for r in results:
+    for v in r.get('Vulnerabilities') or []:
+        sev=v.get('Severity','UNKNOWN')
+        counts[sev]=counts.get(sev,0)+1
+for k,v in counts.items():
+    print(f'| {k} | {v} |')
+" 2>/dev/null || echo "| ERROR | Could not parse |")
+            echo "$CRITICAL" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Image scanned: \`user-api:${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Scan time: $(date -u)" >> $GITHUB_STEP_SUMMARY
+
+      - name: Fail if CRITICAL CVEs found
+        if: steps.critical-scan.outcome == 'failure'
+        run: |
+          echo "PIPELINE BLOCKED: CRITICAL vulnerabilities found in Docker image."
+          echo "Review the Trivy report artifact and fix before merging."
+          exit 1
+
+  # ── Job 3: Dockerfile best-practices lint with Hadolint ───────────────────
+  hadolint:
+    name: Dockerfile Lint (Hadolint)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error      # fail only on ERROR level, warn is ok
+
+      - name: Hadolint summary
+        if: always()
+        run: |
+          echo "## Hadolint Dockerfile Lint" >> $GITHUB_STEP_SUMMARY
+          echo "Checks best practices: non-root user, pinned base images," >> $GITHUB_STEP_SUMMARY
+          echo "no apt-get upgrade, --no-cache-dir on pip, and 40+ other rules." >> $GITHUB_STEP_SUMMARY
+
+  # ── Job 4: Secret detection with Gitleaks ─────────────────────────────────
+  secret-scan:
+    name: Secret Detection (Gitleaks)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # full history — scan all commits not just latest
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+      - name: Secret scan summary
+        if: always()
+        run: |
+          echo "## Gitleaks Secret Detection" >> $GITHUB_STEP_SUMMARY
+          echo "Scanned all commits for: API keys, passwords, tokens," >> $GITHUB_STEP_SUMMARY
+          echo "private keys, connection strings, and 100+ other secret patterns." >> $GITHUB_STEP_SUMMARY
+
+  # ── Job 5: Final gate — all must pass ─────────────────────────────────────
+  security-gate:
+    name: Security Gate (All checks must pass)
+    runs-on: ubuntu-latest
+    needs: [trivy-scan, hadolint, secret-scan]
+    if: always()
+
+    steps:
+      - name: Check all security jobs passed
+        run: |
+          echo "trivy-scan:  ${{ needs.trivy-scan.result }}"
+          echo "hadolint:    ${{ needs.hadolint.result }}"
+          echo "secret-scan: ${{ needs.secret-scan.result }}"
+
+          if [[ "${{ needs.trivy-scan.result }}"  != "success" ]] || \
+             [[ "${{ needs.hadolint.result }}"    != "success" ]] || \
+             [[ "${{ needs.secret-scan.result }}" != "success" ]]; then
+            echo ""
+            echo "SECURITY GATE FAILED — one or more security checks did not pass."
+            echo "Fix all findings before this PR can be merged."
+            exit 1
+          fi
+
+          echo ""
+          echo "All security checks passed. Image is safe to deploy."
